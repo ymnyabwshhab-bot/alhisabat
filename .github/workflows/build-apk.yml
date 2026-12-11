@@ -23,8 +23,13 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Create index.ts entry if missing
+        run: |
+          if [ ! -f index.ts ]; then
+            echo "import { registerRootComponent } from 'expo';" > index.ts
+            echo "import App from './App';" >> index.ts
+            echo "registerRootComponent(App);" >> index.ts
+          fi
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
