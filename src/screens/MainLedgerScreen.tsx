@@ -1,249 +1,313 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
   FlatList,
+  Linking,
+  Modal,
+  Platform,
+  SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
+import {
+  ArrowUpDown,
+  BarChart3,
+  DatabaseBackup,
+  Eye,
+  EyeOff,
+  FileText,
+  Menu,
+  Phone,
+  Plus,
+  Search,
+  Settings,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react-native';
 import { RootStackParamList } from '../../App';
-import { getDb } from '../db/database';
+import {
+  AccountRow,
+  addTransaction,
+  exportDatabaseAsJson,
+  getAccountRunningBalance,
+  getDb,
+  NotificationMode,
+} from '../db/database';
+import {
+  dispatchBackgroundNotification,
+  NotificationSettings,
+} from '../services/notifications';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'MainLedger'>;
 
-interface SummaryRow {
+interface Currency {
+  id: string;
+  code: string;
+  name: string;
+  symbol: string;
+  decimals: number;
+  is_default: number;
+}
+
+interface Category {
   id: string;
   name: string;
-  phone: string;
-  categoryName: string;
-  netBalance: number;
-  lastDate: string;
+}
+
+interface AccountWithBalance extends AccountRow {
+  balance: number;
+  last_date: string | null;
+  category_name: string;
 }
 
 export default function MainLedgerScreen({ navigation }: Props) {
-  const [search, setSearch] = useState('');
-  const [currencyId, setCurrencyId] = useState('cur-yer');
-  const [categoryId, setCategoryId] = useState('all');
-  const [sortAsc, setSortAsc] = useState(false);
-  const [rows, setRows] = useState<SummaryRow[]>([]);
+  const [currencies, setCurrencies] = useState<Currency[]>([]);
+  const [selectedCurrency, setSelectedCurrency] = useState<Currency | null>(null);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [accounts, setAccounts] = useState<AccountWithBalance[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'recent' | 'name' | 'balance'>('recent');
+  const [hideZero, setHideZero] = useState(false);
 
-  const loadRows = useCallback(async () => {
-    const db = await getDb();
-    const list = await db.getAllAsync<SummaryRow>(
-      `SELECT a.id, a.name, COALESCE(a.phone, '') as phone,
-              COALESCE(c.name, 'عام') as categoryName,
-              COALESCE(SUM(CASE WHEN t.type = 'credit' THEN t.amount ELSE -t.amount END), 0) as netBalance,
-              COALESCE(MAX(t.date), substr(a.created_at, 1, 10)) as lastDate
-       FROM accounts a
-       LEFT JOIN categories c ON c.id = a.category_id
-       LEFT JOIN transactions t ON t.account_id = a.id AND t.currency_id = a.currency_id
-       WHERE a.currency_id = ?
-         AND (? = 'all' OR a.category_id = ?)
-       GROUP BY a.id`,
-      [currencyId, categoryId, categoryId]
-    );
-    setRows(list);
-  }, [currencyId, categoryId]);
+  // القائمة الجانبية
+  const [drawerVisible, setDrawerVisible] = useState(false);
+
+  // نافذة الإضافة السريعة (عملية / عميل جديد)
+  const [addModalVisible, setAddModalVisible] = useState(false);
+  const [isNewClient, setIsNewClient] = useState(false);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [newClientName, setNewClientName] = useState('');
+  const [newClientPhone, setNewClientPhone] = useState('+967');
+  const [newClientCategory, setNewClientCategory] = useState('cat-clients');
+  const [amountInput, setAmountInput] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [dateInput, setDateInput] = useState(() => new Date().toISOString().split('T')[0]);
+  const [saving, setSaving] = useState(false);
+
+  // نافذة التقارير السريعة
+  const [reportsModalVisible, setReportsModalVisible] = useState(false);
+
+  const loadData = useCallback(async () => {
+    try {
+      const db = await getDb();
+
+      const curRows = await db.getAllAsync<Currency>('SELECT * FROM currencies ORDER BY is_default DESC');
+      setCurrencies(curRows);
+
+      let activeCur = selectedCurrency;
+      if (!activeCur && curRows.length > 0) {
+        activeCur = curRows[0];
+        setSelectedCurrency(curRows[0]);
+      }
+
+      const catRows = await db.getAllAsync<Category>('SELECT id, name FROM categories');
+      setCategories(catRows);
+
+      if (activeCur) {
+        const accRows = await db.getAllAsync<AccountWithBalance>(
+          `SELECT 
+            a.*,
+            c.name as category_name,
+            COALESCE((
+              SELECT SUM(CASE WHEN t.type = 'credit' THEN t.amount ELSE -t.amount END)
+              FROM transactions t
+              WHERE t.account_id = a.id AND t.currency_id = ?
+            ), 0) as balance,
+            (
+              SELECT MAX(t.date)
+              FROM transactions t
+              WHERE t.account_id = a.id AND t.currency_id = ?
+            ) as last_date
+          FROM accounts a
+          LEFT JOIN categories c ON a.category_id = c.id
+          WHERE a.currency_id = ? AND a.is_settled = 0`,
+          [activeCur.id, activeCur.id, activeCur.id]
+        );
+        setAccounts(accRows);
+      }
+    } catch (err) {
+      console.error('Error loading ledger:', err);
+    }
+  }, [selectedCurrency]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadData();
+    }, [loadData])
+  );
 
   useEffect(() => {
-    const unsub = navigation.addListener('focus', loadRows);
-    loadRows();
-    return unsub;
-  }, [navigation, loadRows]);
+    loadData();
+  }, [selectedCurrency]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const matched = rows.filter(
-      (r) =>
-        !q ||
-        r.name.toLowerCase().includes(q) ||
-        r.phone.includes(q) ||
-        String(Math.abs(r.netBalance)).includes(q) ||
-        r.lastDate.includes(q)
-    );
-    return matched.sort((a, b) =>
-      sortAsc ? a.netBalance - b.netBalance : b.netBalance - a.netBalance
-    );
-  }, [rows, search, sortAsc]);
+  // تصفية وفرز الحسابات
+  const filteredAccounts = accounts
+    .filter((acc) => {
+      if (selectedCategory !== 'all' && acc.category_id !== selectedCategory) return false;
+      if (hideZero && Math.abs(acc.balance) < 0.001) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const matchName = acc.name.toLowerCase().includes(q);
+        const matchPhone = (acc.phone || '').includes(q);
+        return matchName || matchPhone;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === 'name') return a.name.localeCompare(b.name, 'ar');
+      if (sortBy === 'balance') return Math.abs(b.balance) - Math.abs(a.balance);
+      return (b.last_date || b.created_at).localeCompare(a.last_date || a.created_at);
+    });
 
-  const totals = useMemo(() => {
-    let lah = 0;
-    let alayh = 0;
-    for (const r of filtered) {
-      if (r.netBalance > 0) lah += r.netBalance;
-      else if (r.netBalance < 0) alayh += Math.abs(r.netBalance);
+  // حساب الإجماليات (لك / عليك / الصافي)
+  const totalCredit = filteredAccounts
+    .filter((a) => a.balance > 0)
+    .reduce((sum, a) => sum + a.balance, 0);
+
+  const totalDebit = filteredAccounts
+    .filter((a) => a.balance < 0)
+    .reduce((sum, a) => sum + Math.abs(a.balance), 0);
+
+  const netBalance = totalCredit - totalDebit;
+
+  const formatNum = (val: number) => {
+    const dec = selectedCurrency?.decimals ?? 0;
+    return Math.abs(val).toLocaleString('en-US', {
+      minimumFractionDigits: dec,
+      maximumFractionDigits: dec,
+    });
+  };
+
+  // جلب إعدادات الإشعارات من قاعدة البيانات
+  const getNotificationSettings = async (): Promise<NotificationSettings> => {
+    const db = await getDb();
+    const rows = await db.getAllAsync<{ key: string; value: string }>('SELECT key, value FROM settings');
+    const map: Record<string, string> = {};
+    rows.forEach((r) => (map[r.key] = r.value));
+
+    return {
+      globalMode: (map['notification_mode'] as any) || 'off',
+      template:
+        map['notification_template'] ||
+        'مرحباً {client_name}، تم تسجيل مبلغ {amount} {currency} ({type}) مقابل: {note}. رصيدك الحالي: {new_balance} {currency}.',
+      simSlot: (map['sim_slot'] as any) || 'default',
+      whatsappProvider: (map['whatsapp_provider'] as any) || 'intent',
+      whatsappToken: map['whatsapp_token'] || '',
+      whatsappPhoneNumberId: map['whatsapp_phone_id'] || '',
+    };
+  };
+
+  // حفظ عملية جديدة (له أو عليه) + إرسال الإشعار التلقائي
+  const handleSaveTransaction = async (type: 'credit' | 'debit') => {
+    if (!selectedCurrency) return;
+    const numAmount = parseFloat(amountInput.replace(/,/g, ''));
+    if (isNaN(numAmount) || numAmount <= 0) {
+      Alert.alert('تنبيه', 'يرجى إدخال مبلغ صحيح أكبر من الصفر.');
+      return;
     }
-    return { lah, alayh, net: lah - alayh };
-  }, [filtered]);
 
-  return (
-    <View style={styles.container}>
-      <View style={styles.topBar}>
-        <TextInput
-          style={styles.searchInput}
-          placeholder="ابحث بالاسم، المبلغ، التاريخ أو التفاصيل..."
-          value={search}
-          onChangeText={setSearch}
-          textAlign="right"
-        />
-        <View style={styles.currencyRow}>
-          {[
-            { id: 'cur-yer', label: 'YER' },
-            { id: 'cur-sar', label: 'SAR' },
-            { id: 'cur-usd', label: 'USD' },
-          ].map((c) => (
-            <TouchableOpacity
-              key={c.id}
-              style={[styles.tabBtn, currencyId === c.id && styles.tabBtnActive]}
-              onPress={() => setCurrencyId(c.id)}
-            >
-              <Text style={[styles.tabText, currencyId === c.id && styles.tabTextActive]}>
-                {c.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
-          <TouchableOpacity
-            style={styles.settingsBtn}
-            onPress={() => navigation.navigate('Settings')}
-          >
-            <Text style={styles.settingsText}>الإعدادات</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
+    if (isNewClient && !newClientName.trim()) {
+      Alert.alert('تنبيه', 'يرجى إدخال اسم العميل الجديد.');
+      return;
+    }
 
-      <View style={styles.tableHeader}>
-        <Text style={[styles.th, { flex: 2 }]}>الحساب</Text>
-        <TouchableOpacity style={{ flex: 1.2 }} onPress={() => setSortAsc((v) => !v)}>
-          <Text style={styles.th}>الرصيد {sortAsc ? '↑' : '↓'}</Text>
-        </TouchableOpacity>
-        <Text style={[styles.th, { flex: 0.7 }]}>الحالة</Text>
-        <Text style={[styles.th, { flex: 1 }]}>آخر حركة</Text>
-      </View>
+    if (!isNewClient && !selectedAccountId) {
+      Alert.alert('تنبيه', 'يرجى اختيار العميل أو تفعيل خيار "عميل جديد".');
+      return;
+    }
 
-      <FlatList
-        data={filtered}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => {
-          const isLah = item.netBalance > 0;
-          const isAlayh = item.netBalance < 0;
-          const statusLabel = isLah ? 'له' : isAlayh ? 'عليه' : 'متزن';
-          const statusColor = isLah ? '#16A34A' : isAlayh ? '#DC2626' : '#64748B';
+    setSaving(true);
+    try {
+      const db = await getDb();
+      let targetAccountId = selectedAccountId;
+      let clientName = '';
+      let clientPhone = '';
+      let accNotifMode: NotificationMode = 'inherit';
 
-          return (
-            <TouchableOpacity
-              style={styles.row}
-              onPress={() =>
-                navigation.navigate('AccountDetail', {
-                  accountId: item.id,
-                  accountName: item.name,
-                })
-              }
-              onLongPress={() =>
-                Alert.alert(item.name, 'خيارات الحساب', [
-                  { text: 'إلغاء', style: 'cancel' },
-                  {
-                    text: 'حذف الحساب',
-                    style: 'destructive',
-                    onPress: async () => {
-                      const db = await getDb();
-                      await db.runAsync('DELETE FROM accounts WHERE id = ?', [item.id]);
-                      loadRows();
-                    },
-                  },
-                ])
-              }
-            >
-              <View style={{ flex: 2 }}>
-                <Text style={styles.accName}>{item.name}</Text>
-                <Text style={styles.accSub}>{item.categoryName}</Text>
-              </View>
-              <Text style={[styles.balance, { flex: 1.2, color: statusColor }]}>
-                {Math.abs(item.netBalance).toLocaleString()}
-              </Text>
-              <Text style={[styles.status, { flex: 0.7, color: statusColor }]}>
-                {statusLabel}
-              </Text>
-              <Text style={[styles.dateText, { flex: 1 }]}>{item.lastDate}</Text>
-            </TouchableOpacity>
-          );
-        }}
-      />
+      if (isNewClient) {
+        targetAccountId = 'acc_' + Date.now();
+        clientName = newClientName.trim();
+        clientPhone = newClientPhone.trim();
+        await db.runAsync(
+          `INSERT INTO accounts (id, name, phone, category_id, currency_id, notes, notification_mode, is_settled, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'inherit', 0, ?)`,
+          [
+            targetAccountId,
+            clientName,
+            clientPhone,
+            newClientCategory,
+            selectedCurrency.id,
+            '',
+            new Date().toISOString(),
+          ]
+        );
+      } else {
+        const existing = accounts.find((a) => a.id === targetAccountId);
+        if (existing) {
+          clientName = existing.name;
+          clientPhone = existing.phone || '';
+          accNotifMode = existing.notification_mode;
+        }
+      }
 
-      <View style={styles.bottomBar}>
-        <View style={styles.summaryCol}>
-          <Text style={styles.summaryLabel}>إجمالي له</Text>
-          <Text style={[styles.summaryVal, { color: '#16A34A' }]}>
-            {totals.lah.toLocaleString()}
-          </Text>
-        </View>
-        <View style={styles.summaryCol}>
-          <Text style={styles.summaryLabel}>إجمالي عليه</Text>
-          <Text style={[styles.summaryVal, { color: '#DC2626' }]}>
-            {totals.alayh.toLocaleString()}
-          </Text>
-        </View>
-        <View style={styles.summaryCol}>
-          <Text style={styles.summaryLabel}>الصافي</Text>
-          <Text style={styles.summaryVal}>
-            {Math.abs(totals.net).toLocaleString()} {totals.net >= 0 ? 'له' : 'عليه'}
-          </Text>
-        </View>
-      </View>
-    </View>
-  );
-}
+      const txId = 'tx_' + Date.now();
+      await addTransaction({
+        id: txId,
+        account_id: targetAccountId,
+        currency_id: selectedCurrency.id,
+        amount: numAmount,
+        type,
+        note: noteInput.trim() || (type === 'credit' ? 'له' : 'عليه'),
+        date: dateInput,
+      });
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#F8FAFC' },
-  topBar: { backgroundColor: '#FFFFFF', padding: 12, borderBottomWidth: 1, borderColor: '#E2E8F0' },
-  searchInput: {
-    backgroundColor: '#F1F5F9',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
-    marginBottom: 10,
-  },
-  currencyRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
-  tabBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 6, backgroundColor: '#F1F5F9' },
-  tabBtnActive: { backgroundColor: '#0F2942' },
-  tabText: { fontSize: 13, fontWeight: '600', color: '#334155' },
-  tabTextActive: { color: '#FFFFFF' },
-  settingsBtn: { marginStart: 'auto', paddingHorizontal: 12, paddingVertical: 8 },
-  settingsText: { color: '#0F2942', fontWeight: '700', fontSize: 13 },
-  tableHeader: {
-    flexDirection: 'row',
-    backgroundColor: '#E2E8F0',
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-  },
-  th: { fontSize: 12, fontWeight: '700', color: '#1E293B', textAlign: 'right' },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    borderBottomWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  accName: { fontSize: 14, fontWeight: '700', color: '#0F172A' },
-  accSub: { fontSize: 11, color: '#64748B', marginTop: 2 },
-  balance: { fontSize: 14, fontWeight: '700', textAlign: 'right' },
-  status: { fontSize: 13, fontWeight: '700', textAlign: 'center' },
-  dateText: { fontSize: 12, color: '#475569', textAlign: 'left' },
-  bottomBar: {
-    flexDirection: 'row',
-    backgroundColor: '#FFFFFF',
-    borderTopWidth: 1,
-    borderColor: '#CBD5E1',
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-  },
-  summaryCol: { flex: 1, alignItems: 'center' },
-  summaryLabel: { fontSize: 11, color: '#64748B' },
-  summaryVal: { fontSize: 14, fontWeight: '700', color: '#0F172A', marginTop: 2 },
-});
+      // حساب الرصيد الجديد وإرسال الإشعار التلقائي
+      const newBal = await getAccountRunningBalance(targetAccountId);
+      const settings = await getNotificationSettings();
+      const effectiveMode = accNotifMode === 'inherit' ? settings.globalMode : accNotifMode;
+
+      if (effectiveMode !== 'off' && clientPhone) {
+        const balText =
+          newBal > 0
+            ? `${formatNum(newBal)} (له)`
+            : newBal < 0
+            ? `${formatNum(newBal)} (عليه)`
+            : '0 (مصفى)';
+
+        await dispatchBackgroundNotification(clientPhone, effectiveMode, settings, {
+          clientName,
+          typeLabel: type === 'credit' ? 'له' : 'عليه',
+          amount: formatNum(numAmount),
+          currencyName: selectedCurrency.symbol,
+          note: noteInput.trim() || 'بدون تفاصيل',
+          newBalance: balText,
+          date: dateInput,
+        });
+      }
+
+      // تنظيف الحقول وإغلاق النافذة
+      setAmountInput('');
+      setNoteInput('');
+      setNewClientName('');
+      setAddModalVisible(false);
+      await loadData();
+    } catch (e) {
+      Alert.alert('خطأ', 'تعذر حفظ العملية، يرجى المحاولة مرة أخرى.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // خيارات الضغط المطول على العميل
+  const handleAccountLongPress = (acc: AccountWithBalance) => {
+    Alert.alert(acc.name, `الرصيد الحالي: ${formatNum(acc.balance)} ${selectedCurrency?.symbol || ''}`, [
+      {
+        text: 'اتصال هاتفي',
