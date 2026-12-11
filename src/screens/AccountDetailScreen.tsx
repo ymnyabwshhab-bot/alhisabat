@@ -1,230 +1,297 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Alert,
   FlatList,
+  Linking,
+  Modal,
+  SafeAreaView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import {
+  Edit3,
+  FileText,
+  Phone,
+  Search,
+  Send,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react-native';
 import { RootStackParamList } from '../../App';
 import {
+  AccountRow,
   addTransaction,
   getAccountRunningBalance,
   getDb,
+  NotificationMode,
   TransactionRow,
-  TransactionType,
 } from '../db/database';
-import { dispatchBackgroundNotification } from '../services/notifications';
+import {
+  dispatchBackgroundNotification,
+  NotificationSettings,
+} from '../services/notifications';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'AccountDetail'>;
 
-export default function AccountDetailScreen({ route }: Props) {
-  const { accountId, accountName } = route.params;
-  const [amount, setAmount] = useState('');
-  const [note, setNote] = useState('');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
-  const [rows, setRows] = useState<(TransactionRow & { running: number })[]>([]);
-  const [phone, setPhone] = useState('');
-  const [currencyId, setCurrencyId] = useState('cur-yer');
+interface TxWithRunning extends TransactionRow {
+  running_balance: number;
+}
 
-  const loadTransactions = useCallback(async () => {
-    const db = await getDb();
-    const acc = await db.getFirstAsync<{ phone: string; currency_id: string }>(
-      'SELECT phone, currency_id FROM accounts WHERE id = ?',
-      [accountId]
-    );
-    if (acc) {
-      setPhone(acc.phone || '');
-      setCurrencyId(acc.currency_id);
+export default function AccountDetailScreen({ route, navigation }: Props) {
+  const { accountId } = route.params;
+
+  const [account, setAccount] = useState<AccountRow | null>(null);
+  const [currencySymbol, setCurrencySymbol] = useState('');
+  const [currencyName, setCurrencyName] = useState('');
+  const [decimals, setDecimals] = useState(0);
+  const [transactions, setTransactions] = useState<TxWithRunning[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showSearch, setShowSearch] = useState(false);
+
+  // نافذة إضافة/تعديل عملية
+  const [txModalVisible, setTxModalVisible] = useState(false);
+  const [editingTx, setEditingTx] = useState<TransactionRow | null>(null);
+  const [amountInput, setAmountInput] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [dateInput, setDateInput] = useState(() => new Date().toISOString().split('T')[0]);
+  const [saving, setSaving] = useState(false);
+
+  // نافذة تعديل بيانات العميل وقناة الإشعار
+  const [editClientVisible, setEditClientVisible] = useState(false);
+  const [clientName, setClientName] = useState('');
+  const [clientPhone, setClientPhone] = useState('');
+  const [clientNotifMode, setClientNotifMode] = useState<NotificationMode>('inherit');
+
+  const loadAccountDetails = useCallback(async () => {
+    try {
+      const db = await getDb();
+      const acc = await db.getFirstAsync<AccountRow>('SELECT * FROM accounts WHERE id = ?', [
+        accountId,
+      ]);
+      if (!acc) return;
+      setAccount(acc);
+      setClientName(acc.name);
+      setClientPhone(acc.phone || '');
+      setClientNotifMode(acc.notification_mode);
+      navigation.setOptions({ title: acc.name });
+
+      const cur = await db.getFirstAsync<{ symbol: string; name: string; decimals: number }>(
+        'SELECT symbol, name, decimals FROM currencies WHERE id = ?',
+        [acc.currency_id]
+      );
+      if (cur) {
+        setCurrencySymbol(cur.symbol);
+        setCurrencyName(cur.name);
+        setDecimals(cur.decimals);
+      }
+
+      const txRows = await db.getAllAsync<TransactionRow>(
+        'SELECT * FROM transactions WHERE account_id = ? ORDER BY date ASC, created_at ASC',
+        [accountId]
+      );
+
+      let running = 0;
+      const computed: TxWithRunning[] = txRows.map((tx) => {
+        running += tx.type === 'credit' ? tx.amount : -tx.amount;
+        return { ...tx, running_balance: running };
+      });
+
+      setTransactions(computed.reverse());
+    } catch (err) {
+      console.error('Error loading account detail:', err);
     }
-    const list = await db.getAllAsync<TransactionRow>(
-      'SELECT * FROM transactions WHERE account_id = ? ORDER BY date ASC, created_at ASC',
-      [accountId]
-    );
-    let running = 0;
-    setRows(
-      list.map((t) => {
-        running += t.type === 'credit' ? t.amount : -t.amount;
-        return { ...t, running };
-      })
-    );
-  }, [accountId]);
+  }, [accountId, navigation]);
 
-  useEffect(() => {
-    loadTransactions();
-  }, [loadTransactions]);
+  useFocusEffect(
+    useCallback(() => {
+      loadAccountDetails();
+    }, [loadAccountDetails])
+  );
 
-  const handleQuickAdd = async (type: TransactionType) => {
-    const numeric = parseFloat(amount);
-    if (isNaN(numeric) || numeric <= 0) {
-      Alert.alert('تنبيه', 'يرجى إدخال مبلغ صحيح');
+  const formatNum = (val: number) =>
+    Math.abs(val).toLocaleString('en-US', {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    });
+
+  const filteredTransactions = transactions.filter((t) => {
+    if (!searchQuery.trim()) return true;
+    const q = searchQuery.toLowerCase();
+    return (t.note || '').toLowerCase().includes(q) || t.date.includes(q);
+  });
+
+  const totalCredit = transactions
+    .filter((t) => t.type === 'credit')
+    .reduce((sum, t) => sum + t.amount, 0);
+
+  const totalDebit = transactions
+    .filter((t) => t.type === 'debit')
+    .reduce((sum, t) => sum + t.amount, 0);
+
+  const netBalance = totalCredit - totalDebit;
+
+  const getNotificationSettings = async (): Promise<NotificationSettings> => {
+    const db = await getDb();
+    const rows = await db.getAllAsync<{ key: string; value: string }>('SELECT key, value FROM settings');
+    const map: Record<string, string> = {};
+    rows.forEach((r) => (map[r.key] = r.value));
+
+    return {
+      globalMode: (map['notification_mode'] as any) || 'off',
+      template:
+        map['notification_template'] ||
+        'مرحباً {client_name}، تم تسجيل مبلغ {amount} {currency} ({type}) مقابل: {note}. رصيدك الحالي: {new_balance} {currency}.',
+      simSlot: (map['sim_slot'] as any) || 'default',
+      whatsappProvider: (map['whatsapp_provider'] as any) || 'intent',
+      whatsappToken: map['whatsapp_token'] || '',
+      whatsappPhoneNumberId: map['whatsapp_phone_id'] || '',
+    };
+  };
+
+  // حفظ عملية جديدة أو تعديل عملية
+  const handleSaveTx = async (type: 'credit' | 'debit') => {
+    if (!account) return;
+    const num = parseFloat(amountInput.replace(/,/g, ''));
+    if (isNaN(num) || num <= 0) {
+      Alert.alert('تنبيه', 'يرجى إدخال مبلغ صحيح.');
       return;
     }
 
-    await addTransaction({
-      id: `tx-${Date.now()}`,
-      account_id: accountId,
-      currency_id: currencyId,
-      amount: numeric,
-      type,
-      note: note.trim(),
-      date,
-    });
+    setSaving(true);
+    try {
+      const db = await getDb();
+      if (editingTx) {
+        await db.runAsync(
+          'UPDATE transactions SET amount = ?, type = ?, note = ?, date = ? WHERE id = ?',
+          [num, type, noteInput.trim() || (type === 'credit' ? 'له' : 'عليه'), dateInput, editingTx.id]
+        );
+      } else {
+        await addTransaction({
+          id: 'tx_' + Date.now(),
+          account_id: account.id,
+          currency_id: account.currency_id,
+          amount: num,
+          type,
+          note: noteInput.trim() || (type === 'credit' ? 'له' : 'عليه'),
+          date: dateInput,
+        });
+      }
 
-    const newBalance = await getAccountRunningBalance(accountId);
-    await dispatchBackgroundNotification(
-      phone,
-      'both',
+      // إرسال الإشعار التلقائي
+      const newBal = await getAccountRunningBalance(account.id);
+      const settings = await getNotificationSettings();
+      const effectiveMode =
+        account.notification_mode === 'inherit' ? settings.globalMode : account.notification_mode;
+
+      if (effectiveMode !== 'off' && account.phone) {
+        const balText =
+          newBal > 0
+            ? `${formatNum(newBal)} (له)`
+            : newBal < 0
+            ? `${formatNum(newBal)} (عليه)`
+            : '0 (مصفى)';
+
+        await dispatchBackgroundNotification(account.phone, effectiveMode, settings, {
+          clientName: account.name,
+          typeLabel: type === 'credit' ? 'له' : 'عليه',
+          amount: formatNum(num),
+          currencyName: currencySymbol,
+          note: noteInput.trim() || 'بدون تفاصيل',
+          newBalance: balText,
+          date: dateInput,
+        });
+      }
+
+      setEditingTx(null);
+      setAmountInput('');
+      setNoteInput('');
+      setTxModalVisible(false);
+      await loadAccountDetails();
+    } catch (e) {
+      Alert.alert('خطأ', 'تعذر حفظ العملية.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // الضغط المطول على عملية
+  const handleTxLongPress = (tx: TxWithRunning) => {
+    Alert.alert('خيارات العملية', `${tx.note} (${formatNum(tx.amount)} ${currencySymbol})`, [
       {
-        mode: 'both',
-        template:
-          'الأخ {client_name} المحترم، تم قيد مبلغ {amount} {currency} ({type}) عن: {note} بتاريخ {date}. الرصيد: {new_balance}.',
-        simSlot: 'default',
-        whatsappProvider: 'intent',
+        text: 'تعديل العملية',
+        onPress: () => {
+          setEditingTx(tx);
+          setAmountInput(String(tx.amount));
+          setNoteInput(tx.note || '');
+          setDateInput(tx.date);
+          setTxModalVisible(true);
+        },
       },
       {
-        clientName: accountName,
-        typeLabel: type === 'credit' ? 'له' : 'عليه',
-        amount: numeric.toLocaleString(),
-        currencyName: currencyId === 'cur-sar' ? 'ريال سعودي' : currencyId === 'cur-usd' ? 'دولار' : 'ريال يمني',
-        note: note.trim(),
-        newBalance: `${Math.abs(newBalance).toLocaleString()} (${newBalance >= 0 ? 'له' : 'عليه'})`,
-        date,
-      }
+        text: 'حذف العملية',
+        style: 'destructive',
+        onPress: async () => {
+          const db = await getDb();
+          await db.runAsync('DELETE FROM transactions WHERE id = ?', [tx.id]);
+          loadAccountDetails();
+        },
+      },
+      { text: 'إلغاء', style: 'cancel' },
+    ]);
+  };
+
+  // تحديث بيانات العميل وقناة الإشعارات الخاصة به
+  const handleUpdateClient = async () => {
+    if (!account || !clientName.trim()) return;
+    const db = await getDb();
+    await db.runAsync(
+      'UPDATE accounts SET name = ?, phone = ?, notification_mode = ? WHERE id = ?',
+      [clientName.trim(), clientPhone.trim(), clientNotifMode, account.id]
     );
-
-    setAmount('');
-    setNote('');
-    loadTransactions();
+    setEditClientVisible(false);
+    loadAccountDetails();
   };
 
+  // توليد ومشاركة كشف الحساب بصيغة PDF بترويسة المتجر
   const handleExportPdf = async () => {
-    const html = `
-      <html dir="rtl" lang="ar">
-        <body style="font-family: sans-serif; padding: 24px;">
-          <h2>كشف حساب: ${accountName}</h2>
-          <table border="1" cellspacing="0" cellpadding="8" style="width: 100%; border-collapse: collapse;">
-            <tr><th>التاريخ</th><th>المبلغ</th><th>النوع</th><th>التفاصيل</th><th>الرصيد</th></tr>
-            ${rows
-              .map(
-                (r) =>
-                  `<tr><td>${r.date}</td><td>${r.amount}</td><td>${r.type === 'credit' ? 'له' : 'عليه'}</td><td>${r.note}</td><td>${Math.abs(r.running)} ${r.running >= 0 ? 'له' : 'عليه'}</td></tr>`
-              )
-              .join('')}
-          </table>
-        </body>
-      </html>
-    `;
-    const { uri } = await Print.printToFileAsync({ html });
-    await Sharing.shareAsync(uri);
-  };
+    if (!account) return;
+    try {
+      const db = await getDb();
+      const rows = await db.getAllAsync<{ key: string; value: string }>('SELECT key, value FROM settings');
+      const map: Record<string, string> = {};
+      rows.forEach((r) => (map[r.key] = r.value));
 
-  return (
-    <View style={styles.container}>
-      <View style={styles.quickBox}>
-        <TextInput
-          style={styles.input}
-          placeholder="المبلغ"
-          keyboardType="numeric"
-          value={amount}
-          onChangeText={setAmount}
-          textAlign="right"
-        />
-        <TextInput
-          style={styles.input}
-          placeholder="التفاصيل / البيان"
-          value={note}
-          onChangeText={setNote}
-          textAlign="right"
-        />
-        <TextInput
-          style={styles.input}
-          placeholder="التاريخ YYYY-MM-DD"
-          value={date}
-          onChangeText={setDate}
-          textAlign="right"
-        />
-        <View style={styles.btnRow}>
-          <TouchableOpacity
-            style={[styles.actionBtn, { backgroundColor: '#16A34A' }]}
-            onPress={() => handleQuickAdd('credit')}
-          >
-            <Text style={styles.actionText}>+ له</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.actionBtn, { backgroundColor: '#DC2626' }]}
-            onPress={() => handleQuickAdd('debit')}
-          >
-            <Text style={styles.actionText}>- عليه</Text>
-          </TouchableOpacity>
-        </View>
-        <TouchableOpacity style={styles.pdfBtn} onPress={handleExportPdf}>
-          <Text style={styles.pdfText}>تصدير كشف الحساب PDF</Text>
-        </TouchableOpacity>
-      </View>
+      const shopName = map['shop_name'] || 'دفتر الحسابات';
+      const shopPhone = map['shop_phone'] || '';
+      const shopAddress = map['shop_address'] || '';
 
-      <FlatList
-        data={rows}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <TouchableOpacity
-            style={styles.row}
-            onLongPress={() =>
-              Alert.alert('العملية', item.note || 'تفاصيل العملية', [
-                { text: 'إلغاء', style: 'cancel' },
-                {
-                  text: 'حذف',
-                  style: 'destructive',
-                  onPress: async () => {
-                    const db = await getDb();
-                    await db.runAsync('DELETE FROM transactions WHERE id = ?', [item.id]);
-                    loadTransactions();
-                  },
-                },
-              ])
-            }
-          >
-            <Text style={[styles.cell, { flex: 1 }]}>{item.date}</Text>
-            <Text
-              style={[
-                styles.cell,
-                { flex: 1, color: item.type === 'credit' ? '#16A34A' : '#DC2626', fontWeight: '700' },
-              ]}
-            >
-              {item.amount.toLocaleString()} {item.type === 'credit' ? 'له' : 'عليه'}
-            </Text>
-            <Text style={[styles.cell, { flex: 1.4 }]}>{item.note || '—'}</Text>
-            <Text style={[styles.cell, { flex: 1, fontWeight: '700' }]}>
-              {Math.abs(item.running).toLocaleString()} {item.running >= 0 ? 'له' : 'عليه'}
-            </Text>
-          </TouchableOpacity>
-        )}
-      />
-    </View>
-  );
-}
+      const orderedTx = [...transactions].reverse();
+      const tableRows = orderedTx
+        .map(
+          (t) => `
+          <tr>
+            <td>${t.date}</td>
+            <td>${t.note || '-'}</td>
+            <td style="color:#15803D;font-weight:bold;">${t.type === 'credit' ? formatNum(t.amount) : '-'}</td>
+            <td style="color:#B91C1C;font-weight:bold;">${t.type === 'debit' ? formatNum(t.amount) : '-'}</td>
+            <td style="font-weight:bold;">${formatNum(t.running_balance)} ${t.running_balance >= 0 ? 'له' : 'عليه'}</td>
+          </tr>`
+        )
+        .join('');
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#F8FAFC' },
-  quickBox: { backgroundColor: '#FFFFFF', padding: 12, borderBottomWidth: 1, borderColor: '#E2E8F0', gap: 8 },
-  input: { backgroundColor: '#F1F5F9', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, fontSize: 14 },
-  btnRow: { flexDirection: 'row', gap: 10 },
-  actionBtn: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center' },
-  actionText: { color: '#FFFFFF', fontWeight: '800', fontSize: 16 },
-  pdfBtn: { alignItems: 'center', paddingVertical: 8 },
-  pdfText: { color: '#0F2942', fontWeight: '700', fontSize: 13 },
-  row: {
-    flexDirection: 'row',
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 10,
-    paddingHorizontal: 10,
-    borderBottomWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  cell: { fontSize: 12, color: '#0F172A', textAlign: 'right' },
-});
+      const html = `
+        <html dir="rtl" lang="ar">
+        <head>
+          <meta charset="utf-8" />
+          <style>
+            body { font-family: Arial, sans-serif; padding: 20px; color: #0F172A; }
+            .header { background: #0F2942; color: #fff; padding: 16px; border-radius: 8px; text-align: center; margin-bottom: 18px; }
+            .header h1 { margin: 0 0 6px 0; font-size: 22px; }
